@@ -1,3 +1,6 @@
+> **Historical note.** This file describes the first version of the project (January 2026, .NET 9). Metric names, file
+> locations and several claims below are out of date. The [README](README.md) describes the current state.
+
 # OpenTelemetry Enhancements - Implementation Guide
 
 This document describes the OpenTelemetry enhancements made to the ObservaStock trading system.
