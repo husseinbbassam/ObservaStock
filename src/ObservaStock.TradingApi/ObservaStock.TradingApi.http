@@ -1,7 +1,7 @@
 @ObservaStock.TradingApi_HostAddress = http://localhost:5000
 
 ### Health Check
-GET {{ObservaStock.TradingApi_HostAddress}}/api/trades/health
+GET {{ObservaStock.TradingApi_HostAddress}}/health
 Accept: application/json
 
 ###
