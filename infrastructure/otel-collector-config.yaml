@@ -8,19 +8,12 @@ receivers:
 
 processors:
   batch:
-    timeout: 10s
+    timeout: 2s
     send_batch_size: 1024
   
   memory_limiter:
     check_interval: 1s
     limit_mib: 512
-  
-  # Add resource attributes
-  resource:
-    attributes:
-      - key: service.environment
-        value: development
-        action: upsert
 
 exporters:
   # Export traces to Jaeger
@@ -34,35 +27,28 @@ exporters:
     endpoint: "0.0.0.0:8889"
     namespace: observastock
 
-  # Logging exporter for debugging
-  logging:
-    loglevel: info
-
-  # Optional: Export to console for debugging
+  # There is no log store in this demo: logs are printed in the collector's own output
   debug:
     verbosity: detailed
 
 extensions:
   health_check:
     endpoint: 0.0.0.0:13133
-  
-  pprof:
-    endpoint: 0.0.0.0:1777
 
 service:
-  extensions: [health_check, pprof]
+  extensions: [health_check]
   pipelines:
     traces:
       receivers: [otlp]
-      processors: [memory_limiter, batch, resource]
-      exporters: [otlp/jaeger, logging]
+      processors: [memory_limiter, batch]
+      exporters: [otlp/jaeger]
     
     metrics:
       receivers: [otlp]
-      processors: [memory_limiter, batch, resource]
-      exporters: [prometheus, logging]
+      processors: [memory_limiter, batch]
+      exporters: [prometheus]
     
     logs:
       receivers: [otlp]
-      processors: [memory_limiter, batch, resource]
-      exporters: [logging]
+      processors: [memory_limiter, batch]
+      exporters: [debug]
