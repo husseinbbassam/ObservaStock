@@ -12,6 +12,11 @@
     <PackageReference Include="AspNetCore.HealthChecks.UI.Client" Version="9.0.0" />
     <PackageReference Include="AspNetCore.HealthChecks.UI.InMemory.Storage" Version="9.0.0" />
     <PackageReference Include="AspNetCore.HealthChecks.Uris" Version="9.0.0" />
+    <!-- Pinned to patched versions: AspNetCore.HealthChecks.UI pulls in vulnerable ones -->
+    <PackageReference Include="KubernetesClient" Version="17.0.14" />
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
+    <!-- Needed at runtime by HealthChecks.UI; no longer brought in by the newer KubernetesClient -->
+    <PackageReference Include="IdentityModel" Version="5.2.0" />
   </ItemGroup>
 
   <ItemGroup>
