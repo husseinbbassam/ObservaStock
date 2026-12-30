@@ -1,61 +1,17 @@
-using System.Diagnostics.Metrics;
+namespace ObservaStock.TradingApi;
 
-/// <summary>
-/// Middleware that records the size of request payloads into an OpenTelemetry Histogram.
-/// This helps monitor 'Heavy' requests.
-/// </summary>
-public class RequestSizeMiddleware
+/// <summary>Records the size of request bodies that declare a Content-Length.</summary>
+public sealed class RequestSizeMiddleware(RequestDelegate next, TradingMetrics metrics)
 {
-    private readonly RequestDelegate _next;
-    private readonly Histogram<long> _requestSizeHistogram;
-    private readonly ILogger<RequestSizeMiddleware> _logger;
-
-    public RequestSizeMiddleware(
-        RequestDelegate next, 
-        Meter meter, 
-        ILogger<RequestSizeMiddleware> logger)
+    public Task InvokeAsync(HttpContext context)
     {
-        _next = next;
-        _logger = logger;
-        
-        // Create histogram for request payload size
-        _requestSizeHistogram = meter.CreateHistogram<long>(
-            name: "http_request_payload_size_bytes",
-            unit: "bytes",
-            description: "Size of HTTP request payloads in bytes");
-    }
-
-    public async Task InvokeAsync(HttpContext context)
-    {
-        // Only measure requests with content (POST, PUT, PATCH)
-        if (context.Request.ContentLength.HasValue && context.Request.ContentLength.Value > 0)
+        if (context.Request.ContentLength is > 0 and var size)
         {
-            var requestSize = context.Request.ContentLength.Value;
-            
-            // Record the request size with relevant tags
-            _requestSizeHistogram.Record(
-                requestSize,
-                new KeyValuePair<string, object?>("http.method", context.Request.Method),
-                new KeyValuePair<string, object?>("http.route", context.Request.Path.Value ?? "/"));
-
-            _logger.LogDebug(
-                "Request size recorded: {Size} bytes for {Method} {Path}",
-                requestSize,
-                context.Request.Method,
-                context.Request.Path);
+            // The route template, not the path: callers choose the path, and every new value is a new metric series
+            var route = (context.GetEndpoint() as RouteEndpoint)?.RoutePattern.RawText ?? "unmatched";
+            metrics.RequestReceived(context.Request.Method, route, size);
         }
 
-        await _next(context);
-    }
-}
-
-/// <summary>
-/// Extension method to register the RequestSizeMiddleware.
-/// </summary>
-public static class RequestSizeMiddlewareExtensions
-{
-    public static IApplicationBuilder UseRequestSizeRecording(this IApplicationBuilder builder)
-    {
-        return builder.UseMiddleware<RequestSizeMiddleware>();
+        return next(context);
     }
 }

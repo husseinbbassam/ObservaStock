@@ -1,166 +1,115 @@
-using System.Diagnostics.Metrics;
-using ObservaStock.Shared;
+using System.Net;
 using HealthChecks.UI.Client;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+using ObservaStock.Shared;
+using ObservaStock.TradingApi;
+
+const string PriceServiceName = "PriceService";
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Add OpenTelemetry with custom meter
 builder.Services.AddObservaStockOpenTelemetry(
-    serviceName: "ObservaStock.TradingApi",
-    serviceVersion: "1.0.0",
-    otlpEndpoint: builder.Configuration["OpenTelemetry:OtlpEndpoint"] ?? "http://localhost:4317",
-    additionalMeterNames: "TradingMetrics"
-);
+    "ObservaStock.TradingApi",
+    builder.Configuration["OpenTelemetry:OtlpEndpoint"],
+    TradingMetrics.MeterName);
+builder.Services.AddSingleton<TradingMetrics>();
 
-// Add custom meter for Trading Metrics
-var tradingMeter = new Meter("TradingMetrics");
-builder.Services.AddSingleton(tradingMeter);
+var priceServiceUrl = new Uri(builder.Configuration["PriceService:BaseUrl"] ?? "http://localhost:5001");
 
-// Create custom metrics
-var totalTradesPlacedCounter = tradingMeter.CreateCounter<long>("total_trades_placed", "trades", "Total number of trades placed");
-var tradeValueHistogram = tradingMeter.CreateHistogram<double>("trade_value_usd", "USD", "Value of trades in USD");
-
-// Add HttpClient for calling PriceService
-builder.Services.AddHttpClient("PriceService", client =>
+builder.Services.AddHttpClient(PriceServiceName, client =>
 {
-    client.BaseAddress = new Uri(builder.Configuration["PriceService:BaseUrl"] ?? "http://localhost:5001");
-    client.DefaultRequestHeaders.Add("Accept", "application/json");
+    client.BaseAddress = priceServiceUrl;
+    client.Timeout = TimeSpan.FromSeconds(5);
 });
 
-// Add Health Checks
-var priceServiceBaseUrl = builder.Configuration["PriceService:BaseUrl"] ?? "http://localhost:5001";
-var priceServiceHealthUrl = new Uri(new Uri(priceServiceBaseUrl), "/health");
-
+// The URL check uses the HttpClient with the same name as the check, so it shares the settings above
 builder.Services.AddHealthChecks()
-    .AddUrlGroup(
-        priceServiceHealthUrl,
-        name: "PriceService",
-        tags: new[] { "services", "priceservice" })
-    .AddCheck("self", () => Microsoft.Extensions.Diagnostics.HealthChecks.HealthCheckResult.Healthy(), tags: new[] { "services", "tradingapi" });
+    .AddUrlGroup(new Uri(priceServiceUrl, "/health"), name: PriceServiceName);
 
-// Add Health Checks UI
 builder.Services.AddHealthChecksUI(settings =>
 {
-    settings.SetEvaluationTimeInSeconds(10); // Evaluate every 10 seconds
+    settings.SetEvaluationTimeInSeconds(10);
     settings.MaximumHistoryEntriesPerEndpoint(50);
     settings.AddHealthCheckEndpoint("TradingApi", "/health");
 })
 .AddInMemoryStorage();
 
-// Register health check metrics publisher
-builder.Services.AddSingleton<Microsoft.Extensions.Diagnostics.HealthChecks.IHealthCheckPublisher, HealthCheckMetricsPublisher>();
-
-// Publish health check results as metrics
-builder.Services.Configure<Microsoft.Extensions.Diagnostics.HealthChecks.HealthCheckPublisherOptions>(options =>
+builder.Services.AddSingleton<IHealthCheckPublisher, HealthCheckMetricsPublisher>();
+builder.Services.Configure<HealthCheckPublisherOptions>(options =>
 {
     options.Delay = TimeSpan.FromSeconds(5);
     options.Period = TimeSpan.FromSeconds(10);
 });
 
+builder.Services.AddProblemDetails();
 builder.Services.AddOpenApi();
 
 var app = builder.Build();
 
-// Add request size recording middleware
-app.UseRequestSizeRecording();
+app.UseMiddleware<RequestSizeMiddleware>();
 
-// Configure the HTTP request pipeline.
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
 }
 
-// Buy/Sell order endpoint
-app.MapPost("/api/trades", async (TradeRequest request, IHttpClientFactory httpClientFactory, ILogger<Program> logger) =>
+app.MapPost("/api/trades", async (
+    TradeRequest request,
+    IHttpClientFactory httpClientFactory,
+    TradingMetrics metrics,
+    ILogger<Program> logger,
+    CancellationToken cancellationToken) =>
 {
-    logger.LogInformation("Received trade request: {Action} {Quantity} shares of {Symbol}", 
-        request.Action, request.Quantity, request.Symbol);
+    var errors = request.Validate(out var symbol, out var action);
+    if (errors.Count > 0)
+    {
+        return Results.ValidationProblem(errors);
+    }
 
+    PriceResponse price;
     try
     {
-        // Call PriceService to get current stock price
-        var httpClient = httpClientFactory.CreateClient("PriceService");
-        var priceResponse = await httpClient.GetFromJsonAsync<PriceResponse>($"/api/prices/{request.Symbol}");
-        
-        if (priceResponse == null)
+        var client = httpClientFactory.CreateClient(PriceServiceName);
+        using var response = await client.GetAsync($"/api/prices/{symbol}", cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound)
         {
-            logger.LogError("Failed to get price for {Symbol}", request.Symbol);
-            return Results.BadRequest(new { Error = "Failed to get stock price" });
+            return Results.Problem($"Unknown symbol '{symbol}'.", statusCode: StatusCodes.Status404NotFound);
         }
 
-        logger.LogInformation("Retrieved price {Price} for {Symbol}", priceResponse.Price, request.Symbol);
-
-        // Calculate trade value
-        var tradeValue = priceResponse.Price * request.Quantity;
-        
-        // Record metrics
-        totalTradesPlacedCounter.Add(1, new KeyValuePair<string, object?>("symbol", request.Symbol), 
-                                           new KeyValuePair<string, object?>("action", request.Action));
-        tradeValueHistogram.Record(tradeValue, new KeyValuePair<string, object?>("symbol", request.Symbol),
-                                                new KeyValuePair<string, object?>("action", request.Action));
-
-        var response = new TradeResponse
-        {
-            TradeId = Guid.NewGuid().ToString(),
-            Symbol = request.Symbol,
-            Action = request.Action,
-            Quantity = request.Quantity,
-            Price = priceResponse.Price,
-            TotalValue = Math.Round(tradeValue, 2),
-            Timestamp = DateTime.UtcNow,
-            Status = "Completed"
-        };
-
-        logger.LogInformation("Trade completed: {TradeId}, Value: {TotalValue} USD", response.TradeId, response.TotalValue);
-
-        return Results.Ok(response);
+        response.EnsureSuccessStatusCode();
+        price = await response.Content.ReadFromJsonAsync<PriceResponse>(cancellationToken)
+            ?? throw new HttpRequestException("The price service returned an empty response.");
     }
-    catch (Exception ex)
+    catch (Exception exception) when (exception is HttpRequestException
+        || (exception is TaskCanceledException && !cancellationToken.IsCancellationRequested))
     {
-        logger.LogError(ex, "Error processing trade for {Symbol}", request.Symbol);
-        return Results.Problem("An error occurred processing the trade");
+        logger.LogError(exception, "No price available for {Symbol}", symbol);
+        return Results.Problem("The price service is not available.", statusCode: StatusCodes.Status503ServiceUnavailable);
     }
+
+    var trade = new TradeResponse(
+        Guid.NewGuid(),
+        symbol,
+        action.ToString(),
+        request.Quantity,
+        price.Price,
+        price.Price * request.Quantity,
+        DateTime.UtcNow,
+        "Completed");
+
+    metrics.TradePlaced(symbol, action, trade.TotalValue);
+    logger.LogInformation("Trade {TradeId}: {Action} {Quantity} {Symbol} for {TotalValue} USD",
+        trade.TradeId, trade.Action, trade.Quantity, trade.Symbol, trade.TotalValue);
+
+    return Results.Ok(trade);
 })
 .WithName("PlaceTrade");
 
-// Health check endpoints
 app.MapHealthChecks("/health", new HealthCheckOptions
 {
     ResponseWriter = UIResponseWriter.WriteHealthCheckUIResponse
 });
-
-app.MapHealthChecksUI(options =>
-{
-    options.UIPath = "/health-ui";
-});
+app.MapHealthChecksUI(options => options.UIPath = "/health-ui");
 
 app.Run();
-
-// DTOs
-record TradeRequest
-{
-    public required string Symbol { get; init; }
-    public required string Action { get; init; } // "Buy" or "Sell"
-    public required int Quantity { get; init; }
-}
-
-record TradeResponse
-{
-    public required string TradeId { get; init; }
-    public required string Symbol { get; init; }
-    public required string Action { get; init; }
-    public required int Quantity { get; init; }
-    public required double Price { get; init; }
-    public required double TotalValue { get; init; }
-    public required DateTime Timestamp { get; init; }
-    public required string Status { get; init; }
-}
-
-record PriceResponse
-{
-    public required string Symbol { get; init; }
-    public required double Price { get; init; }
-    public required string Currency { get; init; }
-    public required DateTime Timestamp { get; init; }
-}
